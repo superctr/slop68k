@@ -18,15 +18,19 @@ pub enum Base {
 pub struct Value {
     pub n: i32,
     pub base: Option<Base>,
+    /// The value is an address that 2500 A.D. reaches with absolute short
+    /// addressing whatever its size: it comes from a symbol defined in the
+    /// LOW32K or HIGH32K section.
+    pub word: bool,
 }
 
 impl Value {
     pub const fn abs(n: i32) -> Value {
-        Value { n, base: None }
+        Value { n, base: None, word: false }
     }
 
     pub const fn rel(base: Base, n: i32) -> Value {
-        Value { n, base: Some(base) }
+        Value { n, base: Some(base), word: false }
     }
 
     pub fn is_abs(&self) -> bool {

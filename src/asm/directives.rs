@@ -100,6 +100,24 @@ pub(crate) enum Dir {
     Disable,
     /// Directives for the target hardware, which have no effect here.
     Ignored,
+    /// DB, DW and DL of 2500 A.D.: DC with the size in the name.
+    DcSized(Size),
+    /// BLKB, BLKW and BLKL of 2500 A.D.: a count and an optional value.
+    Blk(Size),
+    /// COMMENT of 2500 A.D., which turns the lines up to the next one with
+    /// its delimiter into a comment.
+    Comment,
+    /// LIST of 2500 A.D., with ON or OFF.
+    ListOnOff,
+    /// SECTION of 2500 A.D.: switches to one of the predefined sections.
+    Section2500,
+    /// `.CODE`, `.LOW32K` or `.HIGH32K` of 2500 A.D.: switches to one of the
+    /// predefined sections, whose names are case sensitive. True for the
+    /// sections for absolute short addresses.
+    Code2500(bool),
+    /// EVEN of 2500 A.D., with ON or OFF: whether word and long data are
+    /// aligned.
+    EvenOnOff,
 }
 
 pub(crate) fn lookup(name: &str) -> Option<Dir> {
@@ -185,6 +203,50 @@ pub(crate) fn lookup(name: &str) -> Option<Dir> {
     })
 }
 
+/// The directives of the 2500 A.D. assembler.
+pub(crate) fn lookup_2500ad(name: &str) -> Option<Dir> {
+    // Most directives may be written with a leading dot.
+    let bare = name.strip_prefix('.').unwrap_or(name);
+    Some(match bare {
+        "equ" => Dir::Equ,
+        "set" | "defl" | "var" => Dir::Set,
+        "dc" => Dir::Dc,
+        "db" | "defb" => Dir::DcSized(Size::Byte),
+        "dw" | "defw" => Dir::DcSized(Size::Word),
+        "dl" => Dir::DcSized(Size::Long),
+        "ds" => Dir::Ds,
+        "blkb" => Dir::Blk(Size::Byte),
+        "blkw" => Dir::Blk(Size::Word),
+        "blkl" => Dir::Blk(Size::Long),
+        "org" => Dir::Org,
+        "include" => Dir::Include,
+        "incbin" => Dir::Incbin,
+        "end" => Dir::End,
+        "if" => Dir::If,
+        "ifz" | "iffalse" | "ifntrue" => Dir::IfCmp(Cmp::Eq),
+        "ifnz" | "iftrue" | "ifnfalse" => Dir::IfCmp(Cmp::Ne),
+        "ifdef" => Dir::IfDef(true),
+        "ifndef" => Dir::IfDef(false),
+        "ifsame" => Dir::IfStr(true),
+        "ifnsame" | "ifdiff" => Dir::IfStr(false),
+        "else" => Dir::Else,
+        "endif" | "endc" => Dir::Endif,
+        "macro" => Dir::Macro,
+        "endm" | "macend" => Dir::Endm,
+        "macexit" => Dir::Mexit,
+        "list" => Dir::ListOnOff,
+        "nolist" => Dir::Nolist,
+        "extern" | "external" | "xref" => Dir::Xref,
+        "public" | "xdef" | "global" => Dir::Global,
+        "globals" => Dir::Public,
+        "comment" => Dir::Comment,
+        "even" => Dir::EvenOnOff,
+        "section" => Dir::Section2500,
+        "title" | "subttl" | "subtitle" | "heading" | "page" | "spaces" | "eject" => Dir::Ignored,
+        _ => return None,
+    })
+}
+
 /// Whether a directive opens a conditional block.
 fn opens_conditional(dir: Dir) -> bool {
     matches!(dir, Dir::If | Dir::IfCmp(_) | Dir::IfDef(_) | Dir::IfStr(_) | Dir::Case)
@@ -202,6 +264,15 @@ fn data_size(st: &Statement) -> R<Size> {
 }
 
 impl Assembler<'_> {
+    /// Looks up a directive in the table of the dialect being assembled.
+    pub(crate) fn lookup_dir(&self, lower: &str) -> Option<Dir> {
+        if self.opts.ad2500 {
+            lookup_2500ad(lower)
+        } else {
+            lookup(lower)
+        }
+    }
+
     fn label_of<'a>(&self, st: &Statement<'a>) -> R<&'a str> {
         st.label.ok_or_else(|| "Statement must have a label".to_string())
     }
@@ -238,10 +309,13 @@ impl Assembler<'_> {
                 | Dir::Section
                 | Dir::Alias
                 | Dir::Module
+                | Dir::Section2500
         );
         let places_label = matches!(
             dir,
             Dir::Dc
+                | Dir::DcSized(_)
+                | Dir::Blk(_)
                 | Dir::Dcb
                 | Dir::Ds
                 | Dir::Hex
@@ -336,6 +410,9 @@ impl Assembler<'_> {
                 let e = self.parse_expr(&field)?;
                 let v = match e {
                     Expr::Const(v) => v,
+                    // 2500 A.D. makes two passes, so the value may depend on
+                    // symbols defined further on.
+                    e if self.opts.ad2500 => return self.define(label, None, Some(e), SymKind::Set).map(|_| true),
                     e => Value::abs(self.const_value(&e)?),
                 };
                 self.define(label, Some(v), None, SymKind::Set)?;
@@ -397,6 +474,48 @@ impl Assembler<'_> {
                 self.rs = if field.trim().is_empty() { 0 } else { self.eval_now(&field)? };
             }
             Dir::Dc => self.dir_dc(data_size(st)?, st, text)?,
+            Dir::DcSized(size) => self.dir_dc(size, st, text)?,
+            Dir::Blk(size) => self.dir_blk(size, st, text)?,
+            Dir::Comment => {
+                // The block starts on the line after this one.
+                let field = text[st.operand_at..].trim_start();
+                let delim = field.chars().next().ok_or("Missing delimiter after COMMENT")?;
+                self.comment = Some(delim);
+            }
+            Dir::Section2500 => {
+                // Only the sections that hold the addresses reached with
+                // absolute short addressing are supported, and only for
+                // defining symbols: they are not sections of the output.
+                let field = self.raw_field(text, st.operand_at).trim().to_ascii_lowercase();
+                match field.as_str() {
+                    "low32k" | "high32k" => self.word_section = true,
+                    "code" => self.word_section = false,
+                    _ => return Err(format!("Section '{}' is not supported", field)),
+                }
+            }
+            Dir::Code2500(word) => self.word_section = word,
+            Dir::EvenOnOff => {
+                let field = self.raw_field(text, st.operand_at).trim();
+                if field.eq_ignore_ascii_case("on") {
+                    self.opts.auto_even = true;
+                } else if field.eq_ignore_ascii_case("off") {
+                    self.opts.auto_even = false;
+                } else {
+                    return Err("Expecting ON or OFF after directive".into());
+                }
+            }
+            Dir::ListOnOff => {
+                let field = self.raw_field(text, st.operand_at).trim();
+                if let Some(l) = &mut self.list {
+                    if field.eq_ignore_ascii_case("off") {
+                        l.level = -1;
+                    } else if field.eq_ignore_ascii_case("on") || field.is_empty() {
+                        l.level = 0;
+                    } else {
+                        return Err("Expecting ON or OFF after directive".into());
+                    }
+                }
+            }
             Dir::Dcb => self.dir_dcb(data_size(st)?, st, text)?,
             Dir::Ds => self.dir_ds(data_size(st)?, st, text)?,
             Dir::Hex => self.dir_hex(st, text)?,
@@ -412,6 +531,25 @@ impl Assembler<'_> {
             Dir::Data => self.dir_data(st, text)?,
             Dir::Ieee32 => self.dir_ieee(false, st, text)?,
             Dir::Ieee64 => self.dir_ieee(true, st, text)?,
+            Dir::Org if self.opts.ad2500 && self.cfg.relocatable => {
+                // In a relocatable 2500 A.D. module ORG gives an offset from
+                // the start of the section.
+                let field = self.operand_field(text, st.operand_at)?;
+                let at = self.eval_now(&field)? as u32;
+                let sec = &mut self.sections[self.cur_section];
+                if sec.size == 0 && sec.origin == 0 && !sec.has_data() {
+                    // At the start of the section the offset says where it
+                    // starts, which is up to the linker.
+                    sec.origin = at;
+                } else {
+                    let at = at.wrapping_sub(sec.origin);
+                    if at < self.pc {
+                        return Err("ORG cannot move back in a relocatable section".into());
+                    }
+                    self.reserve(at - self.pc)?;
+                }
+                self.place_label(st)?;
+            }
             Dir::Org => {
                 let field = self.operand_field(text, st.operand_at)?;
                 if self.cfg.relocatable {
@@ -510,9 +648,15 @@ impl Assembler<'_> {
             Dir::Macro | Dir::Macros => {
                 let label = self.label_of(st)?;
                 self.check_name(label)?;
-                let (params, takes_label) = macros::parse_params(&text[st.operand_at..])?;
+                let (params, takes_label) = if self.opts.ad2500 {
+                    (macros::parse_params_2500ad(&text[st.operand_at..])?, false)
+                } else {
+                    macros::parse_params(&text[st.operand_at..])?
+                };
                 let key = self.sym_key(label);
-                if self.syms.find(&key).is_some_and(|id| self.syms.get(id).is_defined()) {
+                // 2500 A.D. keeps the names of macros apart from those of
+                // symbols.
+                if !self.opts.ad2500 && self.syms.find(&key).is_some_and(|id| self.syms.get(id).is_defined()) {
                     return Err(format!("Label '{}' multiply defined", label));
                 }
                 self.start_capture(Capture::Macro {
@@ -830,9 +974,9 @@ impl Assembler<'_> {
             }
             return;
         }
-        let st = statement::parse(text, self.opts.local_char);
+        let st = self.parse_statement(text);
         let mut buf = [0u8; 16];
-        let Some(dir) = super::lowercase(st.mnemonic(), &mut buf).and_then(lookup) else {
+        let Some(dir) = super::lowercase(st.mnemonic(), &mut buf).and_then(|l| self.lookup_dir(l)) else {
             return;
         };
         if opens_conditional(dir) {
@@ -875,7 +1019,7 @@ impl Assembler<'_> {
     fn elseif_condition(&mut self, text: &str) -> R<bool> {
         let text = if text.contains('\\') { self.substitute(text)? } else { text.to_string() };
         self.cur_text = text.as_str().into();
-        let st = statement::parse(&text, self.opts.local_char);
+        let st = self.parse_statement(&text);
         let field = self.operand_field(&text, st.operand_at)?;
         if field.trim().is_empty() {
             return Ok(true);
@@ -932,8 +1076,8 @@ impl Assembler<'_> {
         let dir = if statement::is_blank(text) {
             None
         } else {
-            let st = statement::parse(text, self.opts.local_char);
-            super::lowercase(st.mnemonic(), &mut buf).and_then(lookup)
+            let st = self.parse_statement(text);
+            super::lowercase(st.mnemonic(), &mut buf).and_then(|l| self.lookup_dir(l))
         };
         let Some(cap) = &mut self.capture else { return };
         let mut done = false;
@@ -984,7 +1128,9 @@ impl Assembler<'_> {
         }
         if !done {
             // Lines are kept without their comments.
-            let tidy = statement::tidy(text, self.opts.local_char, self.opts.white_space, super::is_macro_name);
+            let ad2500 = self.opts.ad2500;
+            let is_macro = |m: &str| super::is_macro_name(m, ad2500);
+            let tidy = statement::tidy(text, self.opts.local_char, self.opts.white_space, is_macro);
             if let Some(tidy) = tidy {
                 cap.lines.push(SrcLine { text: tidy.into(), file: line.file, line: line.line });
             }
@@ -1025,21 +1171,47 @@ impl Assembler<'_> {
 
     /// Starts the expansion of a macro.
     pub(crate) fn invoke(&mut self, m: Rc<Macro>, st: &Statement, text: &str) -> R<()> {
-        let (args, all) = macros::parse_args(&text[st.operand_at..])?;
+        let (args, all) = if self.opts.ad2500 {
+            macros::parse_args_2500ad(&text[st.operand_at..])
+        } else {
+            macros::parse_args(&text[st.operand_at..])?
+        };
         if !m.takes_label {
             self.place_label(st)?;
         }
         self.macro_count += 1;
+        let (lines, params) = if self.opts.ad2500 {
+            // The body is expanded as text when the macro is invoked.
+            let lines: Vec<SrcLine> = m
+                .lines
+                .iter()
+                .map(|l| SrcLine {
+                    text: macros::substitute_2500ad(
+                        &l.text,
+                        &m.params,
+                        &args,
+                        self.opts.case_sensitive,
+                        self.macro_count,
+                    )
+                    .into(),
+                    file: l.file,
+                    line: l.line,
+                })
+                .collect();
+            (Rc::new(lines), Rc::new(Vec::new()))
+        } else {
+            (m.lines.clone(), m.params.clone())
+        };
         let ctx = MacroCtx {
             args,
             all,
             size: st.size().to_string(),
             label: st.label.unwrap_or("").to_string(),
-            params: m.params.clone(),
+            params,
             unique: self.macro_count,
             locals: HashMap::new(),
         };
-        self.push_frame(m.lines.clone(), FrameKind::Macro(ctx))
+        self.push_frame(lines, FrameKind::Macro(ctx))
     }
 
     // ------------------------------------------------------------------

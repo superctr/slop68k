@@ -3,6 +3,7 @@
 use super::scan::*;
 use super::statement::Statement;
 use super::{Assembler, R};
+use crate::expr::{BinOp, Expr, UnOp};
 use crate::m68k::fixup::FixKind;
 use crate::m68k::operand::Size;
 use crate::source;
@@ -41,7 +42,11 @@ impl Assembler<'_> {
         let kind = data_kind(size);
         for part in parts {
             if size == Size::Byte && is_string(part) {
-                let bytes = source::encode(&unquote(part));
+                let text = unquote(part);
+                let bytes = match super::exprparse::ascii_designator(&text) {
+                    Some(c) if self.opts.ad2500 => vec![c],
+                    _ => source::encode(&text),
+                };
                 self.emit(&bytes, Vec::new())?;
                 continue;
             }
@@ -62,7 +67,14 @@ impl Assembler<'_> {
         if count < 0 {
             return Err(format!("Illegal value ({})", count));
         }
-        let e = self.parse_expr(parts[1])?;
+        let mut e = self.parse_expr(parts[1])?;
+        if self.dcb_unrelocated {
+            // The offset counts from the start of the section, which an ORG
+            // at the start of the module may have put before the code.
+            let origin = Expr::num(self.sections[self.cur_section].origin as i32);
+            e = Expr::unary(UnOp::Offset, e).map_err(|_| "Error in expression")?;
+            e = Expr::binary(BinOp::Add, e, origin).map_err(|_| "Error in expression")?;
+        }
         let kind = data_kind(size);
         self.list_block(count as u32 * size.bytes());
         match e.as_abs() {
@@ -83,6 +95,22 @@ impl Assembler<'_> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// BLKB, BLKW and BLKL of 2500 A.D.: a count of units, filled with a
+    /// value if one is given.
+    pub(crate) fn dir_blk(&mut self, size: Size, st: &Statement, text: &str) -> R<()> {
+        let field = self.operand_field(text, st.operand_at)?;
+        if split_operands(&field).len() > 1 {
+            // 2500 A.D. does not relocate the value: a label gives its
+            // offset in the section, as if the section were at zero.
+            self.dcb_unrelocated = true;
+            let r = self.dir_dcb(size, st, text);
+            self.dcb_unrelocated = false;
+            r
+        } else {
+            self.dir_ds(size, st, text)
         }
     }
 

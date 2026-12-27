@@ -66,6 +66,8 @@ pub struct Command {
 #[derive(Debug)]
 pub enum Parsed<T> {
     Run(T),
+    /// Put the truncated values of a linked program in place.
+    Fixup(PathBuf),
     Help,
     Version,
 }
@@ -88,6 +90,9 @@ Options:
   -m, --list-macros     List the lines of macro expansions
       --list-skipped    List code skipped by conditional assembly
       --local-time      Use local time, not UTC, for the date and time
+      --2500ad          Read source written for the 2500 A.D. assembler
+      --fixup FILE      Put the addresses truncated as by the 2500 A.D.
+                        linker in place in FILE, a linked ELF program
   -q, --quiet           Print nothing but warnings and errors
   -h, --help            Print this
   -V, --version         Print the version
@@ -126,6 +131,10 @@ fn switch_name(arg: &str) -> Option<&str> {
 #[derive(Default)]
 struct Args {
     opts: Options,
+    /// Option lists in the order they were given, to be applied again on
+    /// top of the options of the dialect.
+    option_lists: Vec<String>,
+    ad2500: bool,
     include_dirs: Vec<PathBuf>,
     defines: Vec<(String, i32)>,
     format: Option<Format>,
@@ -141,6 +150,7 @@ struct Args {
 
 impl Args {
     fn options(&mut self, list: &str) -> Result<(), String> {
+        self.option_lists.push(list.to_string());
         self.opts.apply(list).map_err(|e| format!("{} in '{}'", e, list))
     }
 
@@ -211,10 +221,15 @@ impl Args {
                 flag(attached)?;
                 self.local_time = true;
             }
+            "2500ad" => {
+                flag(attached)?;
+                self.ad2500 = true;
+            }
             "q" | "quiet" => {
                 flag(attached)?;
                 self.quiet = true;
             }
+            "fixup" => return Ok(Some(Parsed::Fixup(PathBuf::from(value("a file name")?)))),
             "h" | "help" => return Ok(Some(Parsed::Help)),
             "V" | "version" => return Ok(Some(Parsed::Version)),
             _ => return Err(format!("Unknown option '{}'", arg)),
@@ -284,9 +299,17 @@ pub fn parse(args: &[String]) -> Result<Parsed<Command>, String> {
 
     let format = match (a.format, &a.object) {
         (Some(f), _) => f,
+        // 2500 A.D. made relocatable modules and nothing else.
+        (None, _) if a.ad2500 => Format::Elf,
         (None, Some(path)) => Format::from_path(path),
         (None, None) => Format::Binary,
     };
+    if a.ad2500 {
+        a.opts = Options::ad2500();
+        for list in &a.option_lists {
+            a.opts.apply(list).map_err(|e| format!("{} in '{}'", e, list))?;
+        }
+    }
     let mut config = Config::new(source);
     config.include_dirs = a.include_dirs;
     config.defines = a.defines;
@@ -496,5 +519,22 @@ mod tests {
         assert!(matches!(parse(&args(&["/?"])), Ok(Parsed::Help)));
         assert!(matches!(parse(&args(&["--version"])), Ok(Parsed::Version)));
         assert!(matches!(parse(&args(&["-V"])), Ok(Parsed::Version)));
+    }
+
+    #[test]
+    fn dialect_of_2500ad() {
+        let c = run(&["--2500ad", "-O", "c-", "-o", "main.bin", "main.asm"]);
+        assert!(c.config.options.ad2500);
+        assert_eq!(c.config.options.local_char, '?');
+        assert!(c.config.options.alt_numeric);
+        // Options given apply on top of those of the dialect, wherever
+        // they are on the command line.
+        assert!(!c.config.options.case_sensitive);
+        // Modules are relocatable, whatever the name of the output.
+        assert_eq!(c.format, Format::Elf);
+        assert!(c.config.relocatable);
+        let c = run(&["-O", "c-", "--2500ad", "-f", "bin", "main.asm"]);
+        assert!(!c.config.options.case_sensitive);
+        assert_eq!(c.format, Format::Binary);
     }
 }

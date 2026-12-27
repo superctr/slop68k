@@ -35,6 +35,11 @@ const STB_GLOBAL: u8 = 1;
 const STT_NOTYPE: u8 = 0;
 const STT_SECTION: u8 = 3;
 
+/// The section that holds the values the linker has to truncate to the size
+/// of their fields. It is not loaded; `slop68k --fixup` puts the values in
+/// place in the linked program.
+pub const FIXUP_SECTION: &str = ".slop68k.fixup";
+
 const R_68K_32: u32 = 1;
 const R_68K_16: u32 = 2;
 const R_68K_8: u32 = 3;
@@ -95,7 +100,9 @@ impl StringTable {
     }
 }
 
+#[derive(Default)]
 struct Header {
+    addr: u32,
     name: u32,
     kind: u32,
     flags: u32,
@@ -180,8 +187,10 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
         .position(|s| s.info >> 4 == STB_GLOBAL)
         .unwrap_or(symbols.len()) as u32;
 
-    // Relocations, by section.
-    let mut relocs: Vec<Vec<u8>> = vec![Vec::new(); sections.len()];
+    // Relocations, by section. Those of values to be truncated go with the
+    // fix-up section, which comes after the others.
+    let mut relocs: Vec<Vec<u8>> = vec![Vec::new(); sections.len() + 1];
+    let mut fixups = Vec::new();
     let mut sorted: Vec<_> = asm.relocs.iter().collect();
     sorted.sort_by_key(|r| (r.section, r.offset));
     for r in sorted {
@@ -190,15 +199,32 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
             Base::Section(n) => n,
             Base::Extern(id) => extern_index.get(&id).copied().unwrap_or(0),
         };
+        if r.truncate {
+            // The address of the field, the value, and the size of the
+            // field: the linker works out the first two in full.
+            let at = fixups.len() as u32;
+            let out = &mut relocs[sections.len()];
+            put32(out, at);
+            put32(out, (r.section as u32) << 8 | R_68K_32);
+            put32(out, r.offset);
+            put32(out, at + 4);
+            put32(out, sym << 8 | R_68K_32);
+            put32(out, r.addend as u32);
+            put32(&mut fixups, 0);
+            put32(&mut fixups, 0);
+            put32(&mut fixups, r.kind.width() as u32);
+            continue;
+        }
         let out = &mut relocs[r.section - 1];
         put32(out, r.offset);
         put32(out, sym << 8 | kind);
         put32(out, r.addend as u32);
     }
+    let has_fixups = !fixups.is_empty();
 
     // Lay out the file: header, section contents, tables, section headers.
     let mut out = vec![0u8; 52];
-    let mut headers = vec![Header { name: 0, kind: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 }];
+    let mut headers = vec![Header::default()];
     for s in sections {
         let (kind, flags) = section_flags(&s.name, s.bss);
         pad(&mut out, 4);
@@ -211,6 +237,7 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
             size = out.len() as u32 - offset;
         }
         headers.push(Header {
+            addr: s.origin,
             name: shstrtab.add(&s.name),
             kind,
             flags,
@@ -222,13 +249,33 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
             entsize: 0,
         });
     }
-    let symtab_index = (1 + sections.len() + relocs.iter().filter(|r| !r.is_empty()).count()) as u32;
+    if has_fixups {
+        pad(&mut out, 4);
+        let offset = out.len() as u32;
+        out.extend_from_slice(&fixups);
+        headers.push(Header {
+            name: shstrtab.add(FIXUP_SECTION),
+            kind: SHT_PROGBITS,
+            offset,
+            size: fixups.len() as u32,
+            align: 4,
+            entsize: 12,
+            ..Header::default()
+        });
+    }
+    let section_count = sections.len() + has_fixups as usize;
+    let symtab_index = (1 + section_count + relocs.iter().filter(|r| !r.is_empty()).count()) as u32;
     for (n, r) in relocs.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
         pad(&mut out, 4);
         let offset = out.len() as u32;
         out.extend_from_slice(r);
+        let name = match sections.get(n) {
+            Some(s) => s.name.as_str(),
+            None => FIXUP_SECTION,
+        };
         headers.push(Header {
-            name: shstrtab.add(&format!(".rela{}", sections[n].name)),
+            addr: 0,
+            name: shstrtab.add(&format!(".rela{}", name)),
             kind: SHT_RELA,
             flags: SHF_INFO_LINK,
             offset,
@@ -250,6 +297,7 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
         put16(&mut out, s.shndx);
     }
     headers.push(Header {
+        addr: 0,
         name: shstrtab.add(".symtab"),
         kind: SHT_SYMTAB,
         flags: 0,
@@ -263,6 +311,7 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
     let offset = out.len() as u32;
     out.extend_from_slice(&strtab.data);
     headers.push(Header {
+        addr: 0,
         name: shstrtab.add(".strtab"),
         kind: SHT_STRTAB,
         flags: 0,
@@ -277,6 +326,7 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
     let offset = out.len() as u32;
     out.extend_from_slice(&shstrtab.data);
     headers.push(Header {
+        addr: 0,
         name,
         kind: SHT_STRTAB,
         flags: 0,
@@ -294,7 +344,7 @@ pub fn write(asm: &Assembly) -> Vec<u8> {
         put32(&mut out, h.name);
         put32(&mut out, h.kind);
         put32(&mut out, h.flags);
-        put32(&mut out, 0);
+        put32(&mut out, h.addr);
         put32(&mut out, h.offset);
         put32(&mut out, h.size);
         put32(&mut out, h.link);

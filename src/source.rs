@@ -92,6 +92,34 @@ fn find_ignoring_case(path: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
+/// The name DOS opens for a file name that does not fit its 8.3 form: each
+/// part of the path cut to eight characters, and its extension to three.
+/// `None` if the name is in that form already.
+pub fn dos_name(name: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<String> = name
+        .split(['/', '\\'])
+        .map(|part| {
+            if part == "." || part == ".." || part.ends_with(':') {
+                return part.to_string();
+            }
+            let (stem, ext) = match part.rfind('.') {
+                Some(n) if n > 0 => (&part[..n], Some(&part[n + 1..])),
+                _ => (part, None),
+            };
+            let stem: String = stem.chars().take(8).collect();
+            let ext: Option<String> = ext.map(|e| e.chars().take(3).collect());
+            let short = match &ext {
+                Some(e) => format!("{}.{}", stem, e),
+                None => stem,
+            };
+            changed |= short != part;
+            short
+        })
+        .collect();
+    changed.then(|| parts.join("/"))
+}
+
 /// Locates a file named in the source or on the command line.
 pub fn locate(name: &str, include_dirs: &[PathBuf], relative_to: Option<&Path>) -> Option<PathBuf> {
     let path = native_path(name);
@@ -138,6 +166,14 @@ mod tests {
     fn bytes_round_trip() {
         let bytes: Vec<u8> = (0..=255).collect();
         assert_eq!(encode(&decode(&bytes)), bytes);
+    }
+
+    #[test]
+    fn shortens_names_as_dos_does() {
+        assert_eq!(dos_name("characters.data").as_deref(), Some("characte.dat"));
+        assert_eq!(dos_name("dir\\longdirectory\\file.long").as_deref(), Some("dir/longdire/file.lon"));
+        assert_eq!(dos_name("short.asm"), None);
+        assert_eq!(dos_name(".\\inc\\a.inc"), None);
     }
 
     #[cfg(not(windows))]

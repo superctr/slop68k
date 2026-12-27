@@ -94,6 +94,113 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// The 2500 A.D. operator written between dots, as in `.AND.`, at the
+/// start of `s`: its name in lower case and its length with the dots.
+fn dot_operator(s: &[u8]) -> Option<(&'static str, usize)> {
+    if s.first() != Some(&b'.') {
+        return None;
+    }
+    let mut n = 1;
+    while n < s.len() && s[n].is_ascii_alphabetic() {
+        n += 1;
+    }
+    if n == 1 || s.get(n) != Some(&b'.') {
+        return None;
+    }
+    let word = std::str::from_utf8(&s[1..n]).ok()?.to_ascii_lowercase();
+    const NAMES: [&str; 17] = [
+        "and", "or", "xor", "not", "eq", "ne", "gt", "lt", "ge", "le", "ugt", "ult", "shl", "shr", "mod", "high", "low",
+    ];
+    NAMES.iter().find(|&&w| w == word).map(|&w| (w, n + 1))
+}
+
+/// The character named by a string in 2500 A.D. source: `"CR"` is a
+/// carriage return rather than two letters, and so on.
+pub(crate) fn ascii_designator(s: &str) -> Option<u8> {
+    Some(match s.to_ascii_uppercase().as_str() {
+        "HT" => 9,
+        "LF" => 10,
+        "CR" => 13,
+        "SP" => 32,
+        _ => return None,
+    })
+}
+
+/// The value of a hexadecimal number with an `H` after it, such as `FFh`.
+fn hex_word(name: &str) -> Option<u32> {
+    let digits = name.strip_suffix(['h', 'H'])?;
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Number of precedence levels of binary operators in 2500 A.D. source.
+const LEVELS_2500AD: usize = 7;
+
+impl Cursor<'_> {
+    /// The binary operator of 2500 A.D. source of the given precedence
+    /// level at the cursor. From lowest to highest the levels are:
+    /// relational, `.HIGH.` and `.LOW.` (which are unary), `.OR.` and
+    /// `.XOR.`, `.AND.`, additive, shift, multiplicative.
+    fn binop_2500ad(&self, level: usize) -> Option<(BinOp, usize)> {
+        let rest = &self.s[self.pos..];
+        if let Some((name, len)) = dot_operator(rest) {
+            let op = match (level, name) {
+                (0, "eq") => BinOp::Eq,
+                (0, "ne") => BinOp::Ne,
+                (0, "gt") => BinOp::Gt,
+                (0, "lt") => BinOp::Lt,
+                (0, "ge") => BinOp::Ge,
+                (0, "le") => BinOp::Le,
+                (0, "ugt") => BinOp::Ugt,
+                (0, "ult") => BinOp::Ult,
+                (2, "or") => BinOp::Or,
+                (2, "xor") => BinOp::Xor,
+                (3, "and") => BinOp::Mask,
+                (5, "shl") => BinOp::Shl,
+                (5, "shr") => BinOp::Shr,
+                (6, "mod") => BinOp::Mod,
+                _ => return None,
+            };
+            return Some((op, len));
+        }
+        let c = *rest.first()?;
+        let n = rest.get(1).copied();
+        match level {
+            0 => match (c, n) {
+                (b'=', _) => Some((BinOp::Eq, 1)),
+                (b'<', Some(b'>')) => Some((BinOp::Ne, 2)),
+                (b'<', Some(b'=')) => Some((BinOp::Le, 2)),
+                (b'>', Some(b'=')) => Some((BinOp::Ge, 2)),
+                (b'<', _) => Some((BinOp::Lt, 1)),
+                (b'>', _) => Some((BinOp::Gt, 1)),
+                _ => None,
+            },
+            2 => match c {
+                b'|' | b'!' => Some((BinOp::Or, 1)),
+                b'^' => Some((BinOp::Xor, 1)),
+                _ => None,
+            },
+            3 => match c {
+                b'&' => Some((BinOp::And, 1)),
+                _ => None,
+            },
+            4 => match c {
+                b'+' => Some((BinOp::Add, 1)),
+                b'-' => Some((BinOp::Sub, 1)),
+                _ => None,
+            },
+            6 => match c {
+                b'*' => Some((BinOp::Mul, 1)),
+                b'/' => Some((BinOp::Div, 1)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 fn eval_error(e: EvalError) -> String {
     match e {
         EvalError::DivZero => "Division by zero".into(),
@@ -169,6 +276,9 @@ impl Assembler<'_> {
     }
 
     fn binary(&mut self, c: &mut Cursor, level: usize) -> R<Expr> {
+        if self.opts.ad2500 {
+            return self.binary_2500ad(c, level);
+        }
         if level >= LEVELS {
             return self.unary(c);
         }
@@ -184,8 +294,50 @@ impl Assembler<'_> {
         Ok(left)
     }
 
+    fn binary_2500ad(&mut self, c: &mut Cursor, level: usize) -> R<Expr> {
+        if level >= LEVELS_2500AD {
+            return self.unary(c);
+        }
+        if level == 1 {
+            // .HIGH. and .LOW. apply to all that follows them up to an
+            // operator of lower precedence.
+            c.skip_ws();
+            let op = match dot_operator(&c.s[c.pos..]) {
+                Some(("high", len)) => Some((UnOp::High, len)),
+                Some(("low", len)) => Some((UnOp::Low, len)),
+                _ => None,
+            };
+            if let Some((op, len)) = op {
+                c.pos += len;
+                let e = self.binary_2500ad(c, 1)?;
+                return Expr::unary(op, e).map_err(eval_error);
+            }
+        }
+        let mut left = self.binary_2500ad(c, level + 1)?;
+        loop {
+            c.skip_ws();
+            let Some((op, len)) = c.binop_2500ad(level) else { break };
+            c.pos += len;
+            c.skip_ws();
+            let right = self.binary_2500ad(c, level + 1)?;
+            left = Expr::binary(op, left, right).map_err(eval_error)?;
+        }
+        Ok(left)
+    }
+
     fn unary(&mut self, c: &mut Cursor) -> R<Expr> {
         c.skip_ws();
+        if self.opts.ad2500 {
+            match dot_operator(&c.s[c.pos..]) {
+                Some(("not", len)) => {
+                    c.pos += len;
+                    let e = self.unary(c)?;
+                    return Expr::unary(UnOp::Not, e).map_err(eval_error);
+                }
+                Some(("high" | "low", _)) => return self.binary_2500ad(c, 1),
+                _ => {}
+            }
+        }
         let op = match c.peek() {
             Some(b'-') => UnOp::Neg,
             Some(b'~') => UnOp::Not,
@@ -217,7 +369,11 @@ impl Assembler<'_> {
                 }
                 Ok(e)
             }
-            b'0'..=b'9' => self.number(c),
+            b'0'..=b'9' => {
+                let e = self.number(c)?;
+                self.skip_number_suffix(c);
+                Ok(e)
+            }
             b'$' => {
                 c.pos += 1;
                 let start = c.pos;
@@ -227,7 +383,32 @@ impl Assembler<'_> {
                     c.pos += 1;
                 }
                 if c.pos == start {
+                    if self.opts.ad2500 {
+                        // On its own the dollar sign is the location counter.
+                        return Ok(Expr::Const(self.line_pc));
+                    }
                     return Err("Non-hexadecimal character starting number".into());
+                }
+                if self.opts.ad2500
+                    && matches!(c.peek(), Some(b'h' | b'H'))
+                    && !c.peek_at(1).is_some_and(|d| is_ident_char(d) && d != b'.')
+                {
+                    // `$4202H` is hexadecimal twice over.
+                    c.pos += 1;
+                }
+                self.skip_number_suffix(c);
+                Ok(Expr::num(n as i32))
+            }
+            b'@' if self.opts.ad2500 => {
+                c.pos += 1;
+                let start = c.pos;
+                let mut n: u32 = 0;
+                while let Some(d @ b'0'..=b'7') = c.peek() {
+                    n = n.wrapping_shl(3) | (d - b'0') as u32;
+                    c.pos += 1;
+                }
+                if c.pos == start {
+                    return Err("Syntax error in expression".into());
                 }
                 Ok(Expr::num(n as i32))
             }
@@ -248,6 +429,11 @@ impl Assembler<'_> {
                 let end = skip_string(c.s, c.pos).ok_or("No closing quote on string")?;
                 let text = unquote(&c.text[c.pos..end]);
                 c.pos = end;
+                if self.opts.ad2500 {
+                    if let Some(ch) = ascii_designator(&text) {
+                        return Ok(Expr::num(ch as i32));
+                    }
+                }
                 // Up to four characters make up a number.
                 if text.chars().count() > 4 {
                     return Err("Too many characters in character constant".into());
@@ -305,6 +491,7 @@ impl Assembler<'_> {
                 "h" | "H" => 16,
                 "b" | "B" => 2,
                 "d" | "D" => 10,
+                "o" | "O" | "q" | "Q" if self.opts.ad2500 => 8,
                 _ => 0,
             };
             if r != 0 && !body.is_empty() {
@@ -327,6 +514,7 @@ impl Assembler<'_> {
             if used != digits.len() {
                 return Err(match radix {
                     16 => "Illegal digit in suffixed hexadecimal number",
+                    8 => "Illegal digit in suffixed octal number",
                     2 => "Illegal digit in suffixed binary number",
                     _ => "Illegal digit in suffixed decimal number",
                 }
@@ -342,9 +530,40 @@ impl Assembler<'_> {
         Ok(Expr::num(n as i32))
     }
 
+    /// 2500 A.D. ignores what looks like a size after a number: `1.s` is 1,
+    /// and so is `1.foo.2`. Operators such as `.and.` are left alone.
+    fn skip_number_suffix(&self, c: &mut Cursor) {
+        if !self.opts.ad2500 {
+            return;
+        }
+        while c.peek() == Some(b'.') && dot_operator(&c.s[c.pos..]).is_none() {
+            let mut n = c.pos + 1;
+            while n < c.s.len() && (c.s[n].is_ascii_alphanumeric() || c.s[n] == b'_') {
+                n += 1;
+            }
+            if n == c.pos + 1 {
+                break;
+            }
+            c.pos = n;
+        }
+    }
+
+    /// End of a name in an expression. In 2500 A.D. source names do not
+    /// hold dots, which start operators.
+    fn name_end(&self, s: &[u8], start: usize) -> usize {
+        if !self.opts.ad2500 {
+            return scan_ident(s, start);
+        }
+        let mut end = start + 1;
+        while end < s.len() && (is_ident_char(s[end]) || s[end] == b'$') && s[end] != b'.' {
+            end += 1;
+        }
+        end
+    }
+
     fn name(&mut self, c: &mut Cursor) -> R<Expr> {
         let start = c.pos;
-        let end = scan_ident(c.s, start);
+        let end = self.name_end(c.s, start);
         let name = &c.text[start..end];
         c.pos = end;
 
@@ -421,6 +640,23 @@ impl Assembler<'_> {
             _ => {}
         }
         let sym = self.syms.get(id);
+        if self.opts.ad2500 {
+            match (sym.kind, sym.value, &sym.expr) {
+                // A variable whose value is not known yet stands for the
+                // expression it was last set to, not for what it will be
+                // set to last.
+                (SymKind::Set, None, Some(e)) => return Ok((**e).clone()),
+                // Hexadecimal numbers may start with a letter: `0FFh` can
+                // be written `FFh`, unless there is a symbol of that name.
+                (SymKind::Undefined, None, None) => {
+                    if let Some(n) = hex_word(name) {
+                        return Ok(Expr::num(n as i32));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sym = self.syms.get(id);
         Ok(match sym.value {
             Some(v) => Expr::Const(v),
             None => Expr::Sym(id),
@@ -448,7 +684,7 @@ impl Assembler<'_> {
         if !is_ident_start(ch, self.opts.local_char) {
             return None;
         }
-        let end = scan_ident(c.s, c.pos);
+        let end = self.name_end(c.s, c.pos);
         let name = &c.text[c.pos..end];
         c.pos = end;
         Some(name)
@@ -536,7 +772,7 @@ impl Assembler<'_> {
             "sect" | "group" | "grouporg" => {
                 let e = self.binary(c, 0)?;
                 return match e {
-                    Expr::Const(v) => Ok(Expr::Const(Value { n: 0, base: v.base })),
+                    Expr::Const(v) => Ok(Expr::Const(Value { n: 0, base: v.base, word: false })),
                     _ => Err(format!("{}'s parameter must be a defined name", func.to_uppercase())),
                 };
             }

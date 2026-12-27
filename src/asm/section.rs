@@ -33,6 +33,11 @@ pub struct Section {
     pub pc: u32,
     /// Address of the section once the layout has been decided.
     pub base: u32,
+    /// For relocatable output: the offset from where the section is linked
+    /// at which its contents start, given by an ORG at the start of a 2500
+    /// A.D. module. It is written to the object file as the address of the
+    /// section, and has to be added to it when the section is linked.
+    pub origin: u32,
 }
 
 impl Section {
@@ -47,6 +52,7 @@ impl Section {
             align: if absolute { 1 } else { 2 },
             pc: 0,
             base: 0,
+            origin: 0,
         }
     }
 

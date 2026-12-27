@@ -268,7 +268,7 @@ impl<'a> Builder<'a> {
 
     /// Address of the byte at `offset` within the instruction.
     fn addr(&self, offset: usize) -> Value {
-        Value { n: self.ctx.pc.n.wrapping_add(offset as i32), base: self.ctx.pc.base }
+        Value { n: self.ctx.pc.n.wrapping_add(offset as i32), base: self.ctx.pc.base, word: false }
     }
 
     /// Patches a value into the bytes emitted so far, or records a fixup if
@@ -362,6 +362,10 @@ impl<'a> Builder<'a> {
         match op {
             Operand::Abs(e) => {
                 if let Expr::Const(v) = &e {
+                    if v.word && v.is_abs() {
+                        // Only the lower word of the address is used.
+                        return Operand::AbsShort(Expr::num(v.n as i16 as i32));
+                    }
                     if opts.opt_pc_rel && allowed & M_PCDISP != 0 {
                         if let Ok(d) = apply_binary(BinOp::Sub, *v, self.addr(ext_at)) {
                             if d.is_abs() && (-32768..=32767).contains(&d.n) {
@@ -486,7 +490,10 @@ impl<'a> Builder<'a> {
             Op::AddSub(sub) => self.enc_addsub(sub, size, ops),
             Op::AddSubA(sub) => {
                 let (src, dst) = two(ops)?;
-                self.enc_adda(sub, size, src, dst)
+                // 2500 A.D. leaves ADDA and SUBA alone, though it turns ADD
+                // and SUB to an address register into their quick forms.
+                let quick = !self.ctx.opts.ad2500;
+                self.enc_adda(sub, size, src, dst, quick)
             }
             Op::AddSubI(sub) => {
                 let (src, dst) = two(ops)?;
@@ -732,7 +739,7 @@ impl<'a> Builder<'a> {
     fn enc_addsub(&mut self, sub: bool, size: Option<Size>, ops: Vec<Operand>) -> R<()> {
         let (src, dst) = two(ops)?;
         match (&src, &dst) {
-            (_, Operand::AddrReg(_)) => self.enc_adda(sub, size, src, dst),
+            (_, Operand::AddrReg(_)) => self.enc_adda(sub, size, src, dst, true),
             (Operand::Imm(_), _) => self.enc_addi(sub, size, src, dst),
             (_, Operand::DataReg(r)) => {
                 let size = size.unwrap_or(Size::Word);
@@ -758,11 +765,11 @@ impl<'a> Builder<'a> {
         enabled && matches!(e.as_abs(), Some(1..=8))
     }
 
-    fn enc_adda(&mut self, sub: bool, size: Option<Size>, src: Operand, dst: Operand) -> R<()> {
+    fn enc_adda(&mut self, sub: bool, size: Option<Size>, src: Operand, dst: Operand, quick: bool) -> R<()> {
         let size = word_or_long(size)?;
         let Operand::AddrReg(r) = dst else { return Err(ERR_MODE.into()) };
         if let Operand::Imm(e) = &src {
-            if self.can_quicken(sub, e) {
+            if quick && self.can_quicken(sub, e) {
                 return self.enc_addq(sub, Some(size), e, dst);
             }
         }
@@ -774,7 +781,7 @@ impl<'a> Builder<'a> {
 
     fn enc_addi(&mut self, sub: bool, size: Option<Size>, src: Operand, dst: Operand) -> R<()> {
         if matches!(dst, Operand::AddrReg(_)) && matches!(src, Operand::Imm(_)) {
-            return self.enc_adda(sub, size, src, dst);
+            return self.enc_adda(sub, size, src, dst, true);
         }
         let Operand::Imm(e) = src else { return Err(ERR_MODE.into()) };
         if self.can_quicken(sub, &e) {

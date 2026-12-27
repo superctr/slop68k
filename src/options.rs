@@ -38,6 +38,9 @@ pub struct Options {
     pub opt_subq: bool,
     /// OMQ - optimise MOVE to MOVEQ.
     pub opt_moveq: bool,
+    /// The source is written for the 2500 A.D. assembler rather than for
+    /// asm68k. This is chosen on the command line, not with OPT.
+    pub ad2500: bool,
 }
 
 impl Default for Options {
@@ -61,11 +64,32 @@ impl Default for Options {
             opt_addq: false,
             opt_subq: false,
             opt_moveq: false,
+            ad2500: false,
         }
     }
 }
 
 impl Options {
+    /// The options that make the assembler behave as the 2500 A.D. 68000
+    /// assembler does. Its local labels start with a question mark, it
+    /// takes numbers written as `0FFh`, and it optimises what asm68k leaves
+    /// alone unless asked: backward branches, absolute addresses that fit
+    /// in a word, and quick forms of MOVE, ADD and SUB.
+    pub fn ad2500() -> Options {
+        Options {
+            alt_numeric: true,
+            case_sensitive: true,
+            local_char: '?',
+            opt_short_branch: true,
+            opt_abs_word: true,
+            opt_addq: true,
+            opt_subq: true,
+            opt_moveq: true,
+            ad2500: true,
+            ..Options::default()
+        }
+    }
+
     /// Applies a comma separated option list such as `ae-,l.,ow+`.
     pub fn apply(&mut self, list: &str) -> Result<(), String> {
         let mut rest = list.trim();

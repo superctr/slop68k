@@ -41,6 +41,19 @@ pub fn is_blank(line: &str) -> bool {
 
 /// Splits a line into its fields.
 pub fn parse(line: &str, local: char) -> Statement<'_> {
+    parse_names(line, local, false)
+}
+
+/// Splits a line into its fields. With `dollar` set names may hold dollar
+/// signs after their first character, as in 2500 A.D. source.
+pub fn parse_names(line: &str, local: char, dollar: bool) -> Statement<'_> {
+    let label_end = |b: &[u8], pos: usize, local: char| {
+        let mut end = label_end(b, pos, local);
+        while dollar && end > pos && end < b.len() && b[end] == b'$' {
+            end = label_end(b, end + 1, local);
+        }
+        end
+    };
     let b = line.as_bytes();
     let mut i = 0;
     let mut label = None;

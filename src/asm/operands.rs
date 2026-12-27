@@ -88,7 +88,15 @@ impl Assembler<'_> {
             return Ok(Operand::Imm(self.parse_expr(&s[1..])?));
         }
 
-        if let Some(r) = self.lookup_reg(s) {
+        let reg = match self.lookup_reg(s) {
+            // 2500 A.D. takes a data or address register with a size, as in
+            // `adda.w d0.w,a0`, to be the register itself.
+            None if self.opts.ad2500 && b.len() > 2 && is_size_suffix(b, b.len() - 2) => {
+                self.lookup_reg(&s[..s.len() - 2]).filter(|r| matches!(r, Reg::Data(_) | Reg::Addr(_)))
+            }
+            r => r,
+        };
+        if let Some(r) = reg {
             return Ok(match r {
                 Reg::Data(n) => Operand::DataReg(n),
                 Reg::Addr(n) => Operand::AddrReg(n),

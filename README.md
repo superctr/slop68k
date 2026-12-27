@@ -115,6 +115,21 @@ code from GCC. In a makefile:
   so a function is called by its name: `jsr main`.
 - Code is for the 68000, so C is to be compiled with `-m68000`.
 
+### Source for the 2500 A.D. assembler
+
+```
+slop68k --2500ad -o main.o main.asm
+```
+
+Source written for the 68000 assembler of 2500 A.D. Software is assembled
+to object files, one for each module, to be joined with the GNU linker
+where the original toolchain used L68K. The syntax, the choices of
+instruction forms and the oddities of that assembler are reproduced, so
+that programs come out as they did from L68K;
+[docs/2500ad.md](docs/2500ad.md) describes them, and how to link. After
+linking, `slop68k --fixup program.elf` puts in place the addresses that
+L68K cut down to the size of their fields.
+
 ## Compatibility
 
 [docs/compatibility.md](docs/compatibility.md) describes the behaviour of
@@ -142,6 +157,14 @@ make them anew, with Wine and a copy of `asm68k.exe`:
 ASM68K=/path/to/asm68k.exe tests/regen.sh
 ```
 
+The cases in `tests/ad2500` are compared in the same way with what the
+2500 A.D. assembler and linker made of them. To make those anew, with the
+DOS emulator [emu2][emu2] and copies of `X68K.EXE` and `L68K.EXE`:
+
+```
+EMU2=/path/to/emu2 X68K=/path/to/X68K.EXE L68K=/path/to/L68K.EXE tests/regen_2500ad.sh
+```
+
 If there is a GCC toolchain for `m68k-elf`, programs written for this
 assembler and for the GNU assembler are linked with C code, and the results
 compared. The toolchain is looked for in the `PATH` and in
@@ -160,3 +183,4 @@ This is free to use for any purpose, under the terms of either the
 you prefer.
 
 [s1]: https://github.com/sonicretro/s1disasm/tree/asm68k
+[emu2]: https://github.com/dmsc/emu2

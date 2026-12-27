@@ -15,6 +15,7 @@ fn main() -> ExitCode {
             println!("slop68k {}\n\n{}", env!("CARGO_PKG_VERSION"), cli::USAGE);
             return ExitCode::SUCCESS;
         }
+        Ok(Parsed::Fixup(path)) => return fixup(&path),
         Ok(Parsed::Version) => {
             println!("slop68k {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -85,5 +86,30 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Puts the truncated addresses of a linked program in place.
+fn fixup(path: &Path) -> ExitCode {
+    let mut data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("slop68k: Could not open file '{}': {}", path.display(), e);
+            return ExitCode::FAILURE;
+        }
+    };
+    match output::fixup::apply(&mut data) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(_) => match std::fs::write(path, &data) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("slop68k: Error writing '{}': {}", path.display(), e);
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("slop68k: {}: {}", path.display(), e);
+            ExitCode::FAILURE
+        }
     }
 }

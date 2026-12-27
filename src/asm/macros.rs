@@ -62,6 +62,102 @@ pub fn parse_params(text: &str) -> Result<(Vec<String>, bool), String> {
     Ok((params, takes_label))
 }
 
+/// Parses the parameter names of a macro definition in 2500 A.D. source,
+/// where the list may end with a comma.
+pub fn parse_params_2500ad(text: &str) -> Result<Vec<String>, String> {
+    let end = operand_end(text.as_bytes(), 0, false);
+    let mut params = Vec::new();
+    for p in text[..end].split(',') {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let b = p.as_bytes();
+        if b[0].is_ascii_digit() || !b.iter().all(|&c| is_ident_char(c) && c != b'.') {
+            return Err("Illegal name for macro parameter".into());
+        }
+        params.push(p.to_string());
+    }
+    Ok(params)
+}
+
+/// Replaces the parameters of a 2500 A.D. macro in a line of its body.
+/// Parameters are whole names anywhere on the line outside of strings, and
+/// a vertical bar joins a parameter to the text next to it.
+pub fn substitute_2500ad(line: &str, params: &[String], args: &[String], case_sensitive: bool, unique: u32) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' || c == b'"' {
+            let end = skip_string(b, i).unwrap_or(b.len());
+            out.push_str(&line[i..end]);
+            i = end;
+        } else if c == b';' {
+            out.push_str(&line[i..]);
+            break;
+        } else if c == b'|' {
+            i += 1;
+        } else if c == b'#' && i > 0 && is_ident_char(b[i - 1]) {
+            // A hash after a name makes it unique to the expansion.
+            out.push_str(&format!("{:04}", unique));
+            i += 1;
+        } else if is_ident_char(c) && c != b'.' {
+            let mut end = i + 1;
+            while end < b.len() && is_ident_char(b[end]) && b[end] != b'.' {
+                end += 1;
+            }
+            let name = &line[i..end];
+            let starts_name = !c.is_ascii_digit() && c != b'$';
+            let same = |p: &String| if case_sensitive { p == name } else { p.eq_ignore_ascii_case(name) };
+            match params.iter().position(same) {
+                Some(n) if starts_name => out.push_str(args.get(n).map_or("", |a| a.as_str())),
+                _ => out.push_str(name),
+            }
+            i = end;
+        } else {
+            let end = (i + 1..=b.len()).find(|&e| line.is_char_boundary(e)).unwrap_or(b.len());
+            out.push_str(&line[i..end]);
+            i = end;
+        }
+    }
+    out
+}
+
+/// Parses the arguments of a macro invocation in 2500 A.D. source. Angle
+/// brackets have no meaning there, and white space may come before a
+/// comma as well as after it.
+pub fn parse_args_2500ad(text: &str) -> (Vec<String>, String) {
+    let b = text.as_bytes();
+    let mut args = Vec::new();
+    let mut i = 0;
+    let mut last_end;
+    if b.is_empty() || b[0] == b';' {
+        return (args, String::new());
+    }
+    loop {
+        i = skip_space(b, i);
+        let start = i;
+        while i < b.len() {
+            match b[i] {
+                b'\'' | b'"' => i = skip_string(b, i).unwrap_or(b.len()),
+                b',' | b' ' | b'\t' | b';' => break,
+                _ => i += 1,
+            }
+        }
+        args.push(text[start..i].to_string());
+        last_end = i;
+        let after = skip_space(b, i);
+        if after < b.len() && b[after] == b',' {
+            i = after + 1;
+        } else {
+            break;
+        }
+    }
+    (args, text[..last_end].to_string())
+}
+
 /// Parses the arguments of a macro invocation. Returns the arguments and
 /// the argument list as it was written.
 pub fn parse_args(text: &str) -> Result<(Vec<String>, String), String> {

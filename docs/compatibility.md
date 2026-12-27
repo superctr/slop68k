@@ -5,6 +5,9 @@ reproduces. Where it is not in the manual, or not as the manual has it, it
 was found by assembling test sources with asm68k itself; most of it is
 covered by the cases in `tests/cases`.
 
+Source for the 2500 A.D. assembler, read with `--2500ad`, is described in
+[2500ad.md](2500ad.md).
+
 ## How a program is assembled
 
 The source is read once. Every instruction is given its size when it is

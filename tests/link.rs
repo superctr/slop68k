@@ -83,6 +83,16 @@ impl Build {
         object
     }
 
+    /// Assembles source written for 2500 A.D.
+    fn assemble_2500ad(&self, name: &str) -> PathBuf {
+        let object = self.out.join(format!("{}.o", name));
+        run(Command::new(env!("CARGO_BIN_EXE_slop68k"))
+            .args(["--2500ad", "-o"])
+            .arg(&object)
+            .arg(self.src.join(format!("{}.asm", name))));
+        object
+    }
+
     /// Assembles with the GNU assembler.
     fn assemble_gnu(&self, name: &str) -> PathBuf {
         let object = self.out.join(format!("{}.gnu.o", name));
@@ -159,4 +169,23 @@ fn links_short_references() {
     let ours = b.link("ours", &[&mod_ours, &ours, &c]);
     let gnu = b.link("gnu", &[&mod_gnu, &gnu, &c]);
     assert_eq!(ours, gnu);
+}
+
+#[test]
+fn truncates_addresses_after_linking() {
+    let Some(b) = Build::new("trunc") else { return };
+    let objects = [b.assemble_2500ad("trunc1"), b.assemble_2500ad("trunc2")];
+    let elf = b.out.join("trunc.elf");
+    let bin = b.out.join("trunc.bin");
+    run(b.tool("ld").arg("-T").arg(b.src.join("trunc.ld")).arg("-o").arg(&elf).args(&objects));
+    run(Command::new(env!("CARGO_BIN_EXE_slop68k")).arg("--fixup").arg(&elf));
+    // Doing it again changes nothing.
+    run(Command::new(env!("CARGO_BIN_EXE_slop68k")).arg("--fixup").arg(&elf));
+    run(b.tool("objcopy").args(["-O", "binary"]).arg(&elf).arg(&bin));
+    let image = fs::read(bin).unwrap();
+    // near is at $20FFF0 and far at $210EFC, past the ORG of $F00.
+    assert_eq!(&image[..10], [0xff, 0xf0, 0x0e, 0xfc, 0x00, 0x00, 0x00, 0x21, 0x0e, 0xfc]);
+    let far = 0x210efc - 0x20fff0;
+    assert_eq!(&image[far - 2..far + 2], [0, 0, 0x0e, 0xfc]);
+    assert_eq!(image.len(), far + 2);
 }

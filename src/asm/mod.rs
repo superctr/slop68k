@@ -25,7 +25,7 @@ use crate::diag::{Message, Severity};
 use crate::expr::{apply_binary, BinOp, EvalError, Expr, SymbolResolver};
 use crate::m68k::encode::{self, EncodeCtx, Op};
 use crate::m68k::fixup::{self, FixKind, Fixup};
-use crate::m68k::operand::Size;
+use crate::m68k::operand::{Operand, Size};
 use crate::options::Options;
 use crate::source::{self, SrcLine};
 use crate::symbol::{SymKind, SymbolTable};
@@ -98,6 +98,9 @@ pub struct Reloc {
     /// What the value is relative to.
     pub base: Base,
     pub addend: i32,
+    /// The address is to be cut down to the size of the field, as the
+    /// linker of 2500 A.D. does, rather than checked to fit it.
+    pub truncate: bool,
 }
 
 /// A symbol as presented to the output writers.
@@ -252,6 +255,14 @@ pub struct Assembler<'c> {
     param_stack: Vec<String>,
     datasize: Option<usize>,
     public: bool,
+    /// Delimiter of the COMMENT block being skipped, in 2500 A.D. source.
+    comment: Option<char>,
+    /// A 2500 A.D. BLKB, BLKW or BLKL is being assembled, which fills with
+    /// the offset of a label rather than its address.
+    pub(crate) dcb_unrelocated: bool,
+    /// A 2500 A.D. section for absolute short addresses is the current one:
+    /// symbols defined with EQU are word addresses.
+    word_section: bool,
 
     pub(crate) sections: Vec<Section>,
     pub(crate) groups: Vec<Group>,
@@ -349,6 +360,9 @@ impl<'c> Assembler<'c> {
             param_stack: Vec::new(),
             datasize: None,
             public: false,
+            comment: None,
+            dcb_unrelocated: false,
+            word_section: false,
             sections: vec![Section::new("", true)],
             groups: Vec::new(),
             section_names: HashMap::new(),
@@ -444,7 +458,15 @@ impl<'c> Assembler<'c> {
             .and_then(|f| f.lines.first())
             .and_then(|l| self.files.get(l.file as usize))
             .and_then(|f| f.dir.clone());
-        source::locate(name, &self.cfg.include_dirs, dir.as_deref())
+        let found = source::locate(name, &self.cfg.include_dirs, dir.as_deref());
+        if found.is_none() && self.opts.ad2500 {
+            // The 2500 A.D. assembler ran on DOS, which takes only as much
+            // of a name as fits in eight characters and three.
+            if let Some(short) = source::dos_name(name) {
+                return source::locate(&short, &self.cfg.include_dirs, dir.as_deref());
+            }
+        }
+        found
     }
 
     /// Reads a source file and makes it the current input.
@@ -548,7 +570,7 @@ impl<'c> Assembler<'c> {
 
     fn until_condition(&mut self, line: &str) -> R<i32> {
         let text = if line.contains('\\') { Cow::Owned(self.substitute(line)?) } else { Cow::Borrowed(line) };
-        let st = statement::parse(&text, self.opts.local_char);
+        let st = self.parse_statement(&text);
         let field = self.operand_field(&text, st.operand_at)?;
         self.eval_now(&field)
     }
@@ -634,7 +656,7 @@ impl<'c> Assembler<'c> {
         if statement::is_blank(text) {
             return false;
         }
-        let st = statement::parse(text, self.opts.local_char);
+        let st = self.parse_statement(text);
         scan::operand_end(text.as_bytes(), st.operand_at, self.opts.white_space) == text.len()
     }
 
@@ -697,6 +719,16 @@ impl<'c> Assembler<'c> {
                 self.error_at("MODULE has no corresponding MODEND".into(), self.site, "");
             }
         }
+        if self.opts.ad2500 && self.cfg.relocatable {
+            // 2500 A.D. modules take up an even number of bytes, so that
+            // the next one linked after them starts at an even address.
+            for sec in self.sections.iter_mut().skip(1).filter(|s| !s.bss && s.size & 1 != 0) {
+                if let Some(c) = sec.chunks.last_mut() {
+                    c.data.push(0);
+                    sec.size += 1;
+                }
+            }
+        }
         // The listing shows the code as it was before values were patched.
         if let Some(l) = &mut self.list {
             l.flush(&self.sections);
@@ -737,7 +769,9 @@ impl<'c> Assembler<'c> {
                 } else if l.is_hidden() {
                     l.end(listed, None);
                 } else {
-                    let tidy: Rc<str> = statement::tidy(text, self.opts.local_char, self.opts.white_space, is_macro_name)
+                    let ad2500 = self.opts.ad2500;
+                    let is_macro = |m: &str| is_macro_name(m, ad2500);
+                    let tidy: Rc<str> = statement::tidy(text, self.opts.local_char, self.opts.white_space, is_macro)
                         .unwrap_or_default()
                         .into();
                     l.end(listed, Some(&tidy));
@@ -756,6 +790,14 @@ impl<'c> Assembler<'c> {
     fn process(&mut self, line: &SrcLine) -> bool {
         let text: &str = &line.text;
 
+        if let Some(delim) = self.comment {
+            // The block ends with the first line that holds its delimiter.
+            if text.contains(delim) {
+                self.comment = None;
+            }
+            return true;
+        }
+
         if self.capture.is_some() {
             self.capture_line(line);
             return true;
@@ -768,7 +810,9 @@ impl<'c> Assembler<'c> {
             return self.cfg.list_skipped;
         }
 
-        let text = if text.contains('\\') {
+        // 2500 A.D. has no backslash syntax, and the second byte of a
+        // Shift-JIS character in a comment may well be a backslash.
+        let text = if text.contains('\\') && !self.opts.ad2500 {
             match self.substitute(text) {
                 Ok(t) => {
                     self.cur_text = t.as_str().into();
@@ -794,7 +838,7 @@ impl<'c> Assembler<'c> {
             return false;
         }
 
-        let st = statement::parse(&text, self.opts.local_char);
+        let st = self.parse_statement(&text);
         match self.execute(&st, &text) {
             Ok(listed) => listed,
             Err(e) => {
@@ -807,9 +851,21 @@ impl<'c> Assembler<'c> {
     /// Carries out a statement. Returns whether it belongs in the listing.
     fn execute(&mut self, st: &Statement, text: &str) -> R<bool> {
         self.line_pc = self.pc_value();
-        let mnemonic = st.mnemonic();
+        let mut mnemonic = st.mnemonic();
+        if self.opts.ad2500 && mnemonic.starts_with('*') {
+            // A comment can start with an asterisk after a label.
+            mnemonic = "";
+        }
         if mnemonic.is_empty() {
             if let Some(label) = st.label {
+                if self.opts.ad2500 {
+                    // A label on a line of its own is at an even address.
+                    self.align_even()?;
+                    self.line_pc = self.pc_value();
+                    if let Some(l) = &mut self.list {
+                        l.set_addr(self.pc);
+                    }
+                }
                 self.define_label(label)?;
             }
             return Ok(true);
@@ -826,10 +882,21 @@ impl<'c> Assembler<'c> {
             l => l,
         };
 
+        if self.opts.ad2500 {
+            // A dot and the name of a section switch to it.
+            let word = match mnemonic {
+                ".CODE" => Some(false),
+                ".LOW32K" | ".HIGH32K" => Some(true),
+                _ => None,
+            };
+            if let Some(word) = word {
+                return self.directive(directives::Dir::Code2500(word), st, text);
+            }
+        }
         if let Some(lower) = lower {
             if !self.disabled.is_empty() && self.disabled.contains(lower) {
                 // Fall through to the macros.
-            } else if let Some(dir) = directives::lookup(lower) {
+            } else if let Some(dir) = self.lookup_dir(lower) {
                 return self.directive(dir, st, text);
             } else if let Some(op) = encode::lookup(lower) {
                 self.instruction(op, st, text)?;
@@ -845,7 +912,10 @@ impl<'c> Assembler<'c> {
 
     fn instruction(&mut self, op: Op, st: &Statement, text: &str) -> R<()> {
         if self.pc & 1 != 0 {
-            self.warn("Instruction has been word aligned");
+            // 2500 A.D. aligns instructions without a word.
+            if !self.opts.ad2500 {
+                self.warn("Instruction has been word aligned");
+            }
             self.emit(&[0], Vec::new())?;
         }
         self.line_pc = self.pc_value();
@@ -870,6 +940,12 @@ impl<'c> Assembler<'c> {
                 Err(e) => return Err(e),
             }
         }
+        // 2500 A.D. takes MOVEA to anything but an address register to be
+        // MOVE.
+        let op = match (op, ops.last()) {
+            (Op::Movea, Some(o)) if self.opts.ad2500 && !matches!(o, Operand::AddrReg(_)) => Op::Move,
+            (op, _) => op,
+        };
         let ctx = EncodeCtx { opts: &self.opts, pc: self.pc_value() };
         let enc = encode::encode(op, size, ops, &ctx)?;
         for w in enc.warnings {
@@ -889,6 +965,11 @@ impl<'c> Assembler<'c> {
     pub(crate) fn raw_field<'a>(&self, text: &'a str, at: usize) -> &'a str {
         let end = scan::operand_end(text.as_bytes(), at, self.opts.white_space);
         &text[at..end]
+    }
+
+    /// Splits a line into its fields.
+    pub(crate) fn parse_statement<'t>(&self, text: &'t str) -> Statement<'t> {
+        statement::parse_names(text, self.opts.local_char, self.opts.ad2500)
     }
 
     /// Lists the current line ahead of the lines it brings in.
@@ -939,7 +1020,9 @@ impl<'c> Assembler<'c> {
         let b = name.as_bytes();
         let ok = !b.is_empty()
             && scan::is_ident_start(b[0], self.opts.local_char)
-            && b[1..].iter().all(|&c| scan::is_ident_char(c) || c as char == self.opts.local_char);
+            && b[1..].iter().all(|&c| {
+                scan::is_ident_char(c) || c as char == self.opts.local_char || (c == b'$' && self.opts.ad2500)
+            });
         if ok {
             Ok(())
         } else {
@@ -968,6 +1051,8 @@ impl<'c> Assembler<'c> {
         if !local {
             let descopes = match kind {
                 SymKind::Label => true,
+                // 2500 A.D. starts a new scope at EQU but not at SET.
+                SymKind::Equ if self.opts.ad2500 => true,
                 SymKind::Equ | SymKind::Set => self.opts.descope_equ,
                 _ => false,
             };
@@ -976,7 +1061,7 @@ impl<'c> Assembler<'c> {
             }
         }
         let key = self.sym_key(name);
-        if self.macros.contains_key(&key) && kind != SymKind::Set {
+        if self.macros.contains_key(&key) && kind != SymKind::Set && !self.opts.ad2500 {
             return Err(format!("Label '{}' multiply defined", name));
         }
         let id = self.syms.intern(&key, name);
@@ -988,8 +1073,17 @@ impl<'c> Assembler<'c> {
             SymKind::Set if kind == SymKind::Set => {}
             SymKind::Equ if kind == SymKind::Equ && value.is_some() && sym.value == value => {}
             SymKind::Extern if kind == SymKind::Label && sym.global => {}
+            // 2500 A.D. lets PUBLIC come before an EQU or SET as well.
+            SymKind::Extern if sym.global && self.opts.ad2500 && matches!(kind, SymKind::Equ | SymKind::Set) => {}
             _ => return Err(format!("Label '{}' multiply defined", name)),
         }
+        let value = match value {
+            Some(mut v) if self.word_section && kind == SymKind::Equ && v.is_abs() => {
+                v.word = true;
+                Some(v)
+            }
+            v => v,
+        };
         let sym = self.syms.get_mut(id);
         sym.name = name.to_string();
         sym.kind = kind;
@@ -997,7 +1091,15 @@ impl<'c> Assembler<'c> {
         sym.expr = expr.map(Rc::new);
         sym.local = local;
         sym.defined_at = Some(site);
-        if (public || sym.global) && !local && matches!(kind, SymKind::Label | SymKind::Equ | SymKind::Set) {
+        // GLOBALS ON of 2500 A.D. does not export variables: modules define
+        // the same ones over and over, which its linker allows and GNU ld
+        // does not.
+        let exports = match kind {
+            SymKind::Label | SymKind::Equ => true,
+            SymKind::Set => sym.global || !self.opts.ad2500,
+            _ => false,
+        };
+        if (public || sym.global) && !local && exports {
             sym.exported = true;
         }
         if let (Some(l), Some(v)) = (&mut self.list, value) {
@@ -1284,7 +1386,8 @@ impl<'c> Assembler<'c> {
             }
             _ => {}
         }
-        self.relocs.push(Reloc { section: f.section, offset, kind: f.fix.kind, base, addend });
+        let truncate = self.opts.ad2500 && matches!(f.fix.kind, FixKind::Data8 | FixKind::Data16);
+        self.relocs.push(Reloc { section: f.section, offset, kind: f.fix.kind, base, addend, truncate });
         Ok(())
     }
 
@@ -1343,10 +1446,13 @@ impl<'c> Assembler<'c> {
 
 /// Whether an opcode is that of a macro, as far as can be told without
 /// knowing which macros there are: it is not an instruction or directive.
-pub(crate) fn is_macro_name(mnemonic: &str) -> bool {
+pub(crate) fn is_macro_name(mnemonic: &str, ad2500: bool) -> bool {
     let mut buf = [0u8; 16];
     match lowercase(mnemonic, &mut buf) {
-        Some(l) => directives::lookup(l).is_none() && encode::lookup(l).is_none(),
+        Some(l) => {
+            let dir = if ad2500 { directives::lookup_2500ad(l) } else { directives::lookup(l) };
+            dir.is_none() && encode::lookup(l).is_none()
+        }
         None => true,
     }
 }

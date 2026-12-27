@@ -6,8 +6,14 @@ use slop68k::cli::{self, Parsed};
 use slop68k::output::elf;
 
 fn assemble(name: &str) -> Vec<u8> {
+    assemble_with(name, &[])
+}
+
+fn assemble_with(name: &str, extra: &[&str]) -> Vec<u8> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("elf").join(name);
-    let args = vec!["/l".to_string(), format!("{},out.o", source.display())];
+    let mut args: Vec<String> = extra.iter().map(|a| a.to_string()).collect();
+    args.push("/l".to_string());
+    args.push(format!("{},out.o", source.display()));
     let Ok(Parsed::Run(cmd)) = cli::parse(&args) else { panic!("bad arguments") };
     assert!(cmd.config.relocatable);
     let asm = slop68k::assemble(&cmd.config);
@@ -20,6 +26,7 @@ struct Section {
     name: String,
     kind: u32,
     flags: u32,
+    addr: u32,
     offset: usize,
     size: usize,
     link: u32,
@@ -86,6 +93,7 @@ impl Object {
                     name: string_at(d, strings + u32_at(d, h) as usize),
                     kind: u32_at(d, h + 4),
                     flags: u32_at(d, h + 8),
+                    addr: u32_at(d, h + 12),
                     offset: u32_at(d, h + 16) as usize,
                     size: u32_at(d, h + 20) as usize,
                     link: u32_at(d, h + 24),
@@ -259,4 +267,46 @@ fn short_relocations() {
     );
     assert_eq!(o.symbol("entry").place, ".text");
     assert!(o.symbol("entry").global);
+}
+
+#[test]
+fn module_2500ad() {
+    let o = Object::parse(assemble_with("module.asm", &["--2500ad"]));
+    let text = o.section(".text");
+    assert_eq!(text.addr, 0x1000, "the ORG at the start");
+    assert_eq!(text.size, 0x1a, "padded to an even size");
+    let code = o.contents(".text");
+    assert_eq!(&code[4..12], [0, 0, 0x10, 0x18, 0, 0, 0x10, 0x18], "offset of the label");
+    assert_eq!(&code[0x14..0x16], [0x61, 0x00]);
+    assert_eq!(code[0x18..], [1, 0]);
+    // Values to be truncated have the address of their field and their
+    // value in a section of their own, which is not loaded.
+    let fixup = o.section(".slop68k.fixup");
+    assert_eq!((fixup.kind, fixup.flags), (1, 0));
+    assert_eq!(o.contents(".slop68k.fixup"), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    assert_eq!(
+        o.relocs(".slop68k.fixup"),
+        [
+            reloc(0x00, "32", ".text", 0),
+            reloc(0x04, "32", ".text", 0),
+            reloc(0x0c, "32", ".text", 2),
+            reloc(0x10, "32", ".text", 4),
+        ]
+    );
+    assert_eq!(
+        o.relocs(".text"),
+        [
+            reloc(0x0c, "32", ".text", 0x18),
+            reloc(0x10, "32", "ext", 0),
+            reloc(0x16, "PC16", "ext", 0),
+        ]
+    );
+    // GLOBALS ON exports labels and equates, but not variables.
+    assert!(o.symbol("start").global);
+    assert!(o.symbol("equate").global);
+    assert_eq!(o.symbol("equate").place, "ABS");
+    assert!(!o.symbols.iter().any(|s| s.name == "var" && s.global));
+    assert!(!o.symbol("hidden").global);
+    assert!(!o.symbol("target").global);
+    assert_eq!(o.symbol("ext").place, "UND");
 }

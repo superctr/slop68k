@@ -13,6 +13,13 @@ pub enum UnOp {
     Neg,
     Not,
     LogNot,
+    /// The upper byte of the lower word, `.HIGH.` of 2500 A.D.
+    High,
+    /// The lowest byte, `.LOW.` of 2500 A.D.
+    Low,
+    /// The offset of a value from the start of its section, as if the
+    /// section were at address zero.
+    Offset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +40,13 @@ pub enum BinOp {
     Gt,
     Le,
     Ge,
+    /// Unsigned comparisons, `.UGT.` and `.ULT.` of 2500 A.D.
+    Ugt,
+    Ult,
+    /// `.AND.` of 2500 A.D. On a relocatable value it masks the offset
+    /// and leaves the base for the linker to add, which truncates the sum
+    /// to the size of the field.
+    Mask,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +158,12 @@ impl Expr {
 }
 
 pub fn apply_unary(op: UnOp, v: Value) -> Result<Value, EvalError> {
+    if op == UnOp::Offset {
+        return match v.base {
+            None | Some(crate::value::Base::Section(_)) => Ok(Value::abs(v.n)),
+            Some(_) => Err(EvalError::NotAbsolute),
+        };
+    }
     if !v.is_abs() {
         return Err(EvalError::NotAbsolute);
     }
@@ -157,19 +177,28 @@ pub fn apply_unary(op: UnOp, v: Value) -> Result<Value, EvalError> {
                 0
             }
         }
+        UnOp::High => (v.n >> 8) & 0xff,
+        UnOp::Low => v.n & 0xff,
+        UnOp::Offset => v.n,
     }))
 }
 
 pub fn apply_binary(op: BinOp, a: Value, b: Value) -> Result<Value, EvalError> {
     match (a.base, b.base) {
-        (None, None) => apply_abs(op, a.n, b.n).map(Value::abs),
+        (None, None) => {
+            let mut v = apply_abs(op, a.n, b.n).map(Value::abs)?;
+            // An offset from a word address is a word address.
+            v.word = matches!(op, BinOp::Add | BinOp::Sub) && (a.word || b.word);
+            Ok(v)
+        }
         (Some(_), None) => match op {
-            BinOp::Add => Ok(Value { n: a.n.wrapping_add(b.n), base: a.base }),
-            BinOp::Sub => Ok(Value { n: a.n.wrapping_sub(b.n), base: a.base }),
+            BinOp::Mask => Ok(Value { n: a.n & b.n, base: a.base, word: false }),
+            BinOp::Add => Ok(Value { n: a.n.wrapping_add(b.n), base: a.base, word: false }),
+            BinOp::Sub => Ok(Value { n: a.n.wrapping_sub(b.n), base: a.base, word: false }),
             _ => Err(EvalError::NotAbsolute),
         },
         (None, Some(_)) => match op {
-            BinOp::Add => Ok(Value { n: a.n.wrapping_add(b.n), base: b.base }),
+            BinOp::Add => Ok(Value { n: a.n.wrapping_add(b.n), base: b.base, word: false }),
             _ => Err(EvalError::NotAbsolute),
         },
         (Some(x), Some(y)) => {
@@ -184,7 +213,9 @@ pub fn apply_binary(op: BinOp, a: Value, b: Value) -> Result<Value, EvalError> {
                 | BinOp::Lt
                 | BinOp::Gt
                 | BinOp::Le
-                | BinOp::Ge => apply_abs(op, a.n, b.n).map(Value::abs),
+                | BinOp::Ge
+                | BinOp::Ugt
+                | BinOp::Ult => apply_abs(op, a.n, b.n).map(Value::abs),
                 _ => Err(EvalError::NotAbsolute),
             }
         }
@@ -212,7 +243,7 @@ fn apply_abs(op: BinOp, a: i32, b: i32) -> Result<i32, EvalError> {
         // Shift counts wrap at 32 and right shifts are logical, as in asm68k.
         BinOp::Shl => ((a as u32) << (b as u32 & 31)) as i32,
         BinOp::Shr => ((a as u32) >> (b as u32 & 31)) as i32,
-        BinOp::And => a & b,
+        BinOp::And | BinOp::Mask => a & b,
         BinOp::Or => a | b,
         BinOp::Xor => a ^ b,
         BinOp::Eq => t(a == b),
@@ -221,6 +252,8 @@ fn apply_abs(op: BinOp, a: i32, b: i32) -> Result<i32, EvalError> {
         BinOp::Gt => t(a > b),
         BinOp::Le => t(a <= b),
         BinOp::Ge => t(a >= b),
+        BinOp::Ugt => t(a as u32 > b as u32),
+        BinOp::Ult => t((a as u32) < b as u32),
     })
 }
 
